@@ -61,7 +61,8 @@ export const registerPamAccountRouter = async (server: FastifyZodProvider) => {
       response: {
         200: z.object({
           dependencies: PamAccountDependenciesSchema.extend({
-            resourceName: z.string().nullable().optional()
+            resourceName: z.string().nullable().optional(),
+            lastSyncMessage: z.string().nullable().optional()
           }).array()
         })
       }
@@ -149,6 +150,34 @@ export const registerPamAccountRouter = async (server: FastifyZodProvider) => {
       });
 
       return { dependency };
+    }
+  });
+
+  server.route({
+    method: "POST",
+    url: "/:accountId/rotate",
+    config: {
+      rateLimit: writeLimit
+    },
+    schema: {
+      operationId: "triggerPamAccountRotation",
+      description: "Manually trigger credential rotation for a PAM account",
+      params: z.object({
+        accountId: z.string().uuid()
+      }),
+      response: {
+        202: z.object({
+          success: z.boolean(),
+          accountId: z.string().uuid()
+        })
+      }
+    },
+    onRequest: verifyAuth([AuthMode.JWT]),
+    handler: async (req, res) => {
+      await server.services.pamAccount.triggerManualRotation(req.params.accountId, req.permission);
+
+      void res.status(202);
+      return { success: true, accountId: req.params.accountId };
     }
   });
 

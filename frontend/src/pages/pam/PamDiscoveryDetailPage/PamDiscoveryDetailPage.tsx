@@ -199,9 +199,17 @@ const DiscoveryConfigurationSection = ({
             )}
           </DetailValue>
         </Detail>
-        {(source.discoveryConfiguration?.caCert as string) && (
+        {(source.discoveryConfiguration?.ldapCaCert as string) && (
           <Detail>
-            <DetailLabel>CA Certificate</DetailLabel>
+            <DetailLabel>LDAP CA Certificate</DetailLabel>
+            <DetailValue>
+              <Badge variant="success">Provided</Badge>
+            </DetailValue>
+          </Detail>
+        )}
+        {(source.discoveryConfiguration?.winrmCaCert as string) && (
+          <Detail>
+            <DetailLabel>WinRM CA Certificate</DetailLabel>
             <DetailValue>
               <Badge variant="success">Provided</Badge>
             </DetailValue>
@@ -301,7 +309,7 @@ const RunExpandedContent = ({
   errorMessage?: string | null;
 }) => {
   const adEnum = progress?.adEnumeration;
-  const depScan = progress?.dependencyScan;
+  const depScan = progress?.machineEnumeration;
   const machineErrors = progress?.machineErrors;
   const hasMachineErrors = machineErrors && Object.keys(machineErrors).length > 0;
 
@@ -310,7 +318,7 @@ const RunExpandedContent = ({
       <div className="flex gap-10">
         {adEnum && (
           <div className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium tracking-wider text-muted uppercase">
+            <span className="text-xs font-medium tracking-wider text-label uppercase">
               AD Enumeration
             </span>
             <Badge
@@ -326,8 +334,8 @@ const RunExpandedContent = ({
         )}
         {depScan && (
           <div className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium tracking-wider text-muted uppercase">
-              Dependency Scan
+            <span className="text-xs font-medium tracking-wider text-label uppercase">
+              Machine Enumeration
             </span>
             <Badge
               variant={PROGRESS_BADGE_MAP[depScan.status] || "info"}
@@ -359,7 +367,7 @@ const RunExpandedContent = ({
       )}
       {hasMachineErrors && (
         <div className="flex flex-col gap-1.5">
-          <span className="text-xs font-medium tracking-wider text-muted uppercase">
+          <span className="text-xs font-medium tracking-wider text-label uppercase">
             Machine Errors
           </span>
           <div className="mb-0.5 flex items-center gap-2 rounded border border-yellow-500/30 bg-yellow-500/10 px-3 py-2 text-xs text-yellow-400">
@@ -376,7 +384,7 @@ const RunExpandedContent = ({
                 className="rounded border border-red-500/30 bg-red-500/10 px-3 py-2 font-mono text-xs"
               >
                 <span className="font-semibold text-foreground">{host}</span>
-                <span className="ml-2 text-muted">{err}</span>
+                <span className="ml-2 whitespace-pre-wrap text-label">{err}</span>
               </div>
             ))}
           </div>
@@ -482,7 +490,7 @@ const RunsTab = ({
               const isExpanded = expandedRunId === run.id;
               const hasDetails =
                 run.progress?.adEnumeration ||
-                run.progress?.dependencyScan ||
+                run.progress?.machineEnumeration ||
                 run.errorMessage ||
                 (run.progress?.machineErrors && Object.keys(run.progress.machineErrors).length > 0);
 
