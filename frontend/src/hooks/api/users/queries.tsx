@@ -6,6 +6,7 @@ import { SessionStorageKeys } from "@app/const";
 import { queryClient as qc } from "@app/hooks/api/reactQuery";
 
 import { APIKeyDataV2 } from "../apiKeys/types";
+import { authKeys } from "../auth/queries";
 import { MfaMethod } from "../auth/types";
 import { TGroupWithProjectMemberships } from "../groups/types";
 import { setAuthToken } from "../reactQuery";
@@ -325,7 +326,7 @@ export const logoutUser = async () => {
 };
 
 // Utility function to clear session storage and query cache
-export const clearSession = (keepQueryClient?: boolean) => {
+export const clearSession = () => {
   setAuthToken(""); // Clear authentication token
   localStorage.removeItem("protectedKey");
   localStorage.removeItem("protectedKeyIV");
@@ -338,15 +339,32 @@ export const clearSession = (keepQueryClient?: boolean) => {
   localStorage.removeItem("orgData.id");
   sessionStorage.removeItem(SessionStorageKeys.CLI_TERMINAL_TOKEN);
 
-  if (!keepQueryClient) {
-    qc.clear();
-  }
+  qc.clear();
 };
 
-export const useLogoutUser = (keepQueryClient?: boolean) => {
+let logoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+export const useLogoutUser = () => {
   return useMutation({
-    mutationFn: logoutUser,
-    onSuccess: () => clearSession(keepQueryClient)
+    mutationFn: async () => {
+      if (logoutTimer) {
+        clearTimeout(logoutTimer);
+        logoutTimer = null;
+      }
+      setAuthToken("");
+      // Remove the login check cache immediately so the restrict-login-signup
+      // middleware doesn't find stale auth data and redirect to select-organization.
+      qc.removeQueries({ queryKey: authKeys.getAuthToken });
+      await logoutUser();
+    },
+    onSuccess: () => {
+      // Delay cache clear so the route transition completes first and
+      // useSuspenseQuery components unmount before their cache is removed.
+      logoutTimer = setTimeout(() => {
+        clearSession();
+        logoutTimer = null;
+      }, 1000);
+    }
   });
 };
 

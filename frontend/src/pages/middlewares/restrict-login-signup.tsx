@@ -83,13 +83,11 @@ export const Route = createFileRoute("/_restrict-login-signup")({
     }
 
     const data = await context.queryClient
-      .fetchQuery({
+      .ensureQueryData({
         queryKey: authKeys.getAuthToken,
         queryFn: fetchAuthToken
       })
-      .catch(() => {
-        return null;
-      });
+      .catch(() => null);
     if (!data) return;
 
     setAuthToken(data.token);

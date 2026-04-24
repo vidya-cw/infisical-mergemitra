@@ -80,7 +80,7 @@ export type TFeatureSet = {
   pkiEst: boolean;
   pkiAcme: false;
   pkiScep: false;
-  enforceMfa: boolean;
+  enforceMfa: false;
   projectTemplates: false;
   kmip: false;
   gateway: false;
@@ -94,6 +94,7 @@ export type TFeatureSet = {
   fips: false;
   eventSubscriptions: false;
   secretShareExternalBranding: false;
+  emailDomainVerification: false;
 };
 
 export type TOrgPlansTableDTO = {

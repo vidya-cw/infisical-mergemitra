@@ -22,11 +22,7 @@ import {
   UpdateOrgDTO
 } from "./types";
 
-export type TOrgWithSubOrgs = {
-  id: string;
-  name: string;
-  slug: string;
-  createdAt: string;
+export type TOrgWithSubOrgs = Organization & {
   userJoinedAt?: string | null;
   subOrganizations: { id: string; name: string; slug: string; userJoinedAt?: string | null }[];
 };
@@ -74,17 +70,19 @@ export const useGetOrganizations = () => {
   });
 };
 
+export const fetchOrganizationsWithSubOrgs = async () => {
+  const {
+    data: { organizations }
+  } = await apiRequest.get<{ organizations: TOrgWithSubOrgs[] }>(
+    "/api/v1/organization/accessible-with-sub-orgs"
+  );
+  return organizations;
+};
+
 export const useGetOrganizationsWithSubOrgs = () => {
   return useQuery({
     queryKey: organizationKeys.getUserOrganizationsWithSubOrgs,
-    queryFn: async () => {
-      const {
-        data: { organizations }
-      } = await apiRequest.get<{ organizations: TOrgWithSubOrgs[] }>(
-        "/api/v1/organization/accessible-with-sub-orgs"
-      );
-      return organizations;
-    }
+    queryFn: fetchOrganizationsWithSubOrgs
   });
 };
 

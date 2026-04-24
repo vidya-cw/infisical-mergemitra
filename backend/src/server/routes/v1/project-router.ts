@@ -14,7 +14,6 @@ import {
   ProjectType,
   SecretFoldersSchema,
   SortDirection,
-  UserEncryptionKeysSchema,
   UsersSchema
 } from "@app/db/schemas";
 import { ProjectMicrosoftTeamsConfigsSchema } from "@app/db/schemas/project-microsoft-teams-configs";
@@ -95,11 +94,10 @@ export const registerProjectRouter = async (server: FastifyZodProvider) => {
               firstName: true,
               lastName: true,
               id: true
-            })
-              .merge(UserEncryptionKeysSchema.pick({ publicKey: true }))
-              .extend({
-                isOrgMembershipActive: z.boolean()
-              }),
+            }).extend({
+              publicKey: z.string().optional().nullable(),
+              isOrgMembershipActive: z.boolean()
+            }),
             project: SanitizedProjectSchema.pick({ name: true, id: true }),
             roles: z.array(
               z.object({
