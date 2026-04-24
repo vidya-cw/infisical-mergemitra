@@ -3,8 +3,9 @@ import net from "node:net";
 import { ForbiddenError } from "@casl/ability";
 import * as x509 from "@peculiar/x509";
 
-import { OrganizationActionScope, OrgMembershipRole, OrgMembershipStatus, TRelays } from "@app/db/schemas";
+import { OrganizationActionScope, OrgMembershipRole, OrgMembershipStatus, TableName, TRelays } from "@app/db/schemas";
 import { PgSqlLock } from "@app/keystore/keystore";
+import { getConfig } from "@app/lib/config/env";
 import { crypto } from "@app/lib/crypto";
 import { DatabaseErrorCode } from "@app/lib/error-codes";
 import { BadRequestError, DatabaseError, NotFoundError } from "@app/lib/errors";
@@ -14,7 +15,7 @@ import { withGatewayV2Proxy } from "@app/lib/gateway-v2/gateway-v2";
 import { logger } from "@app/lib/logger";
 import { OrgServiceActor } from "@app/lib/types";
 import { TAppConnectionDALFactory } from "@app/services/app-connection/app-connection-dal";
-import { ActorAuthMethod, ActorType } from "@app/services/auth/auth-type";
+import { ActorAuthMethod, ActorType, AuthTokenType } from "@app/services/auth/auth-type";
 import { constructPemChainFromCerts } from "@app/services/certificate/certificate-fns";
 import { CertExtendedKeyUsage, CertKeyAlgorithm, CertKeyUsage } from "@app/services/certificate/certificate-types";
 import {
@@ -39,6 +40,7 @@ import { TPermissionServiceFactory } from "../permission/permission-service-type
 import { TPkiDiscoveryConfigDALFactory } from "../pki-discovery/pki-discovery-config-dal";
 import { TRelayDALFactory } from "../relay/relay-dal";
 import { TRelayServiceFactory } from "../relay/relay-service";
+import { TGatewayEnrollmentTokenDALFactory } from "./gateway-enrollment-token-dal";
 import { GATEWAY_ACTOR_OID, GATEWAY_ROUTING_INFO_OID, PAM_INFO_OID } from "./gateway-v2-constants";
 import { TGatewayV2DALFactory } from "./gateway-v2-dal";
 import { GatewayHealthCheckStatus, TGatewayV2ConnectionDetails } from "./gateway-v2-types";
@@ -49,6 +51,7 @@ type TGatewayV2ServiceFactoryDep = {
   kmsService: TKmsServiceFactory;
   relayService: TRelayServiceFactory;
   gatewayV2DAL: TGatewayV2DALFactory;
+  gatewayEnrollmentTokenDAL: TGatewayEnrollmentTokenDALFactory;
   relayDAL: TRelayDALFactory;
   permissionService: TPermissionServiceFactory;
   orgDAL: Pick<TOrgDALFactory, "findOrgMembersByRole">;
@@ -70,6 +73,7 @@ export const gatewayV2ServiceFactory = ({
   kmsService,
   relayService,
   gatewayV2DAL,
+  gatewayEnrollmentTokenDAL,
   relayDAL,
   permissionService,
   orgDAL,
@@ -82,6 +86,15 @@ export const gatewayV2ServiceFactory = ({
   aiMcpServerDAL,
   pkiDiscoveryConfigDAL
 }: TGatewayV2ServiceFactoryDep) => {
+  const ENROLLMENT_TOKEN_TTL_SECONDS = 3600;
+
+  const $generateEnrollmentToken = () => {
+    const plainToken = `gwe_${crypto.randomBytes(32).toString("base64url")}`;
+    const tokenHash = crypto.nativeCrypto.createHash("sha256").update(plainToken).digest("hex");
+    const expiresAt = new Date(Date.now() + ENROLLMENT_TOKEN_TTL_SECONDS * 1000);
+    return { plainToken, tokenHash, expiresAt };
+  };
+
   const $validateIdentityAccessToGateway = async (orgId: string, actorId: string, actorAuthMethod: ActorAuthMethod) => {
     const { permission } = await permissionService.getOrgPermission({
       scope: OrganizationActionScope.Any,
@@ -337,9 +350,27 @@ export const gatewayV2ServiceFactory = ({
       countMap.set(id, (countMap.get(id) ?? 0) + count);
     }
 
+    // Check enrollment token status for each gateway
+    const allTokens = await gatewayEnrollmentTokenDAL.find({ orgId: orgPermission.orgId });
+    const now = new Date();
+    const tokenStatusMap = new Map<string, "pending" | "expired">();
+    for (const token of allTokens) {
+      if (!token.usedAt && token.gatewayId) {
+        const isExpired = token.expiresAt <= now;
+        const current = tokenStatusMap.get(token.gatewayId);
+        // A non-expired token takes priority over an expired one
+        if (!isExpired) {
+          tokenStatusMap.set(token.gatewayId, "pending");
+        } else if (!current) {
+          tokenStatusMap.set(token.gatewayId, "expired");
+        }
+      }
+    }
+
     return gateways.map((gateway) => ({
       ...gateway,
-      connectedResourcesCount: countMap.get(gateway.id) ?? 0
+      connectedResourcesCount: countMap.get(gateway.id) ?? 0,
+      enrollmentTokenStatus: tokenStatusMap.get(gateway.id) ?? null
     }));
   };
 
@@ -648,30 +679,147 @@ export const gatewayV2ServiceFactory = ({
     };
   };
 
+  const $issueGatewayCerts = async ({
+    orgId,
+    orgCAs,
+    relayName,
+    gateway
+  }: {
+    orgId: string;
+    orgCAs: Awaited<ReturnType<typeof $getOrgCAs>>;
+    relayName: string;
+    gateway: { id: string; name: string };
+  }) => {
+    const alg = keyAlgorithmToAlgCfg(CertKeyAlgorithm.RSA_2048);
+    const gatewayServerCaCert = new x509.X509Certificate(orgCAs.gatewayServerCaCertificate);
+    const rootGatewayCaCert = new x509.X509Certificate(orgCAs.rootGatewayCaCertificate);
+    const gatewayClientCaCert = new x509.X509Certificate(orgCAs.gatewayClientCaCertificate);
+
+    const gatewayServerCaSkObj = crypto.nativeCrypto.createPrivateKey({
+      key: orgCAs.gatewayServerCaPrivateKey,
+      format: "der",
+      type: "pkcs8"
+    });
+    const gatewayServerCaPrivateKey = await crypto.nativeCrypto.subtle.importKey(
+      "pkcs8",
+      gatewayServerCaSkObj.export({ format: "der", type: "pkcs8" }),
+      alg,
+      true,
+      ["sign"]
+    );
+
+    const gatewayServerKeys = await crypto.nativeCrypto.subtle.generateKey(alg, true, ["sign", "verify"]);
+    const gatewayServerCertIssuedAt = new Date();
+    const gatewayServerCertExpireAt = new Date(new Date().setDate(new Date().getDate() + 1));
+    const gatewayServerCertPrivateKey = crypto.nativeCrypto.KeyObject.from(gatewayServerKeys.privateKey);
+
+    const gatewayServerCertExtensions: x509.Extension[] = [
+      new x509.BasicConstraintsExtension(false),
+      await x509.AuthorityKeyIdentifierExtension.create(gatewayServerCaCert, false),
+      await x509.SubjectKeyIdentifierExtension.create(gatewayServerKeys.publicKey),
+      new x509.CertificatePolicyExtension(["2.5.29.32.0"]), // anyPolicy
+      new x509.KeyUsagesExtension(
+        // eslint-disable-next-line no-bitwise
+        x509.KeyUsageFlags[CertKeyUsage.DIGITAL_SIGNATURE] | x509.KeyUsageFlags[CertKeyUsage.KEY_ENCIPHERMENT],
+        true
+      ),
+      new x509.ExtendedKeyUsageExtension([x509.ExtendedKeyUsage[CertExtendedKeyUsage.SERVER_AUTH]], true),
+      new x509.SubjectAlternativeNameExtension([
+        { type: "dns", value: "localhost" },
+        { type: "ip", value: "127.0.0.1" },
+        { type: "ip", value: "::1" }
+      ])
+    ];
+
+    const gatewayServerSerialNumber = createSerialNumber();
+    const gatewayServerCertificate = await x509.X509CertificateGenerator.create({
+      serialNumber: gatewayServerSerialNumber,
+      subject: `O=${orgId},CN=Gateway`,
+      issuer: gatewayServerCaCert.subject,
+      notBefore: gatewayServerCertIssuedAt,
+      notAfter: gatewayServerCertExpireAt,
+      signingKey: gatewayServerCaPrivateKey,
+      publicKey: gatewayServerKeys.publicKey,
+      signingAlgorithm: alg,
+      extensions: gatewayServerCertExtensions
+    });
+
+    const relayCredentials = await relayService.getCredentialsForGateway({
+      relayName,
+      orgId,
+      gatewayId: gateway.id,
+      gatewayName: gateway.name
+    });
+
+    return {
+      gatewayId: gateway.id,
+      relayHost: relayCredentials.relayHost,
+      pki: {
+        serverCertificate: gatewayServerCertificate.toString("pem"),
+        serverPrivateKey: gatewayServerCertPrivateKey.export({ format: "pem", type: "pkcs8" }).toString(),
+        clientCertificateChain: constructPemChainFromCerts([gatewayClientCaCert, rootGatewayCaCert])
+      },
+      ssh: {
+        clientCertificate: relayCredentials.clientSshCert,
+        clientPrivateKey: relayCredentials.clientSshPrivateKey,
+        serverCAPublicKey: relayCredentials.serverCAPublicKey
+      }
+    };
+  };
+
   const registerGateway = async ({
     orgId,
     actorId,
+    actorType,
     actorAuthMethod,
     relayName,
     name
   }: {
     orgId: string;
     actorId: string;
+    actorType: ActorType;
     actorAuthMethod: ActorAuthMethod;
-    relayName: string;
-    name: string;
+    relayName?: string;
+    name?: string;
   }) => {
-    await $validateIdentityAccessToGateway(orgId, actorId, actorAuthMethod);
     const orgCAs = await $getOrgCAs(orgId);
 
-    let relay: TRelays = await relayDAL.findOne({ orgId, name: relayName });
-    if (!relay) {
-      relay = await relayDAL.findOne({ name: relayName, orgId: null });
+    // Enrollment-flow gateways authenticate with GATEWAY_ACCESS_TOKEN — the gateway row
+    // already exists, so we just look it up and issue fresh certs using its stored relay.
+    if (actorType === ActorType.GATEWAY) {
+      const gateway = await gatewayV2DAL.findById(actorId);
+      if (!gateway || gateway.orgId !== orgId) {
+        throw new NotFoundError({ message: `Gateway ${actorId} not found` });
+      }
+
+      let resolvedRelay: TRelays | undefined;
+      if (relayName) {
+        resolvedRelay = await relayDAL.findOne({ orgId, name: relayName });
+        if (!resolvedRelay) resolvedRelay = await relayDAL.findOne({ name: relayName, orgId: null });
+        if (!resolvedRelay) throw new NotFoundError({ message: `Relay ${relayName} not found` });
+      } else {
+        if (!gateway.relayId) throw new NotFoundError({ message: "No relay associated with this gateway" });
+        resolvedRelay = await relayDAL.findById(gateway.relayId);
+        if (!resolvedRelay) throw new NotFoundError({ message: "No relay associated with this gateway" });
+      }
+
+      return $issueGatewayCerts({ orgId, orgCAs, relayName: resolvedRelay.name, gateway });
     }
 
-    if (!relay) {
-      throw new NotFoundError({ message: `Relay ${relayName} not found` });
+    // Identity-based flow: upsert the gateway row then issue certs.
+    await $validateIdentityAccessToGateway(orgId, actorId, actorAuthMethod);
+
+    if (!name) {
+      throw new BadRequestError({ message: "Gateway name is required" });
     }
+
+    if (!relayName) {
+      throw new BadRequestError({ message: "Relay name is required" });
+    }
+
+    let relay: TRelays = await relayDAL.findOne({ orgId, name: relayName });
+    if (!relay) relay = await relayDAL.findOne({ name: relayName, orgId: null });
+    if (!relay) throw new NotFoundError({ message: `Relay ${relayName} not found` });
 
     try {
       const [gateway] = await gatewayV2DAL.upsert(
@@ -686,81 +834,7 @@ export const gatewayV2ServiceFactory = ({
         ["identityId"]
       );
 
-      const alg = keyAlgorithmToAlgCfg(CertKeyAlgorithm.RSA_2048);
-      const gatewayServerCaCert = new x509.X509Certificate(orgCAs.gatewayServerCaCertificate);
-      const rootGatewayCaCert = new x509.X509Certificate(orgCAs.rootGatewayCaCertificate);
-      const gatewayClientCaCert = new x509.X509Certificate(orgCAs.gatewayClientCaCertificate);
-
-      const gatewayServerCaSkObj = crypto.nativeCrypto.createPrivateKey({
-        key: orgCAs.gatewayServerCaPrivateKey,
-        format: "der",
-        type: "pkcs8"
-      });
-      const gatewayServerCaPrivateKey = await crypto.nativeCrypto.subtle.importKey(
-        "pkcs8",
-        gatewayServerCaSkObj.export({ format: "der", type: "pkcs8" }),
-        alg,
-        true,
-        ["sign"]
-      );
-
-      const gatewayServerKeys = await crypto.nativeCrypto.subtle.generateKey(alg, true, ["sign", "verify"]);
-      const gatewayServerCertIssuedAt = new Date();
-      const gatewayServerCertExpireAt = new Date(new Date().setDate(new Date().getDate() + 1));
-      const gatewayServerCertPrivateKey = crypto.nativeCrypto.KeyObject.from(gatewayServerKeys.privateKey);
-
-      const gatewayServerCertExtensions: x509.Extension[] = [
-        new x509.BasicConstraintsExtension(false),
-        await x509.AuthorityKeyIdentifierExtension.create(gatewayServerCaCert, false),
-        await x509.SubjectKeyIdentifierExtension.create(gatewayServerKeys.publicKey),
-        new x509.CertificatePolicyExtension(["2.5.29.32.0"]), // anyPolicy
-        new x509.KeyUsagesExtension(
-          // eslint-disable-next-line no-bitwise
-          x509.KeyUsageFlags[CertKeyUsage.DIGITAL_SIGNATURE] | x509.KeyUsageFlags[CertKeyUsage.KEY_ENCIPHERMENT],
-          true
-        ),
-        new x509.ExtendedKeyUsageExtension([x509.ExtendedKeyUsage[CertExtendedKeyUsage.SERVER_AUTH]], true),
-        new x509.SubjectAlternativeNameExtension([
-          { type: "dns", value: "localhost" },
-          { type: "ip", value: "127.0.0.1" },
-          { type: "ip", value: "::1" }
-        ])
-      ];
-
-      const gatewayServerSerialNumber = createSerialNumber();
-      const gatewayServerCertificate = await x509.X509CertificateGenerator.create({
-        serialNumber: gatewayServerSerialNumber,
-        subject: `O=${orgId},CN=Gateway`,
-        issuer: gatewayServerCaCert.subject,
-        notBefore: gatewayServerCertIssuedAt,
-        notAfter: gatewayServerCertExpireAt,
-        signingKey: gatewayServerCaPrivateKey,
-        publicKey: gatewayServerKeys.publicKey,
-        signingAlgorithm: alg,
-        extensions: gatewayServerCertExtensions
-      });
-
-      const relayCredentials = await relayService.getCredentialsForGateway({
-        relayName,
-        orgId,
-        gatewayId: gateway.id,
-        gatewayName: gateway.name
-      });
-
-      return {
-        gatewayId: gateway.id,
-        relayHost: relayCredentials.relayHost,
-        pki: {
-          serverCertificate: gatewayServerCertificate.toString("pem"),
-          serverPrivateKey: gatewayServerCertPrivateKey.export({ format: "pem", type: "pkcs8" }).toString(),
-          clientCertificateChain: constructPemChainFromCerts([gatewayClientCaCert, rootGatewayCaCert])
-        },
-        ssh: {
-          clientCertificate: relayCredentials.clientSshCert,
-          clientPrivateKey: relayCredentials.clientSshPrivateKey,
-          serverCAPublicKey: relayCredentials.serverCAPublicKey
-        }
-      };
+      return await $issueGatewayCerts({ orgId, orgCAs, relayName, gateway });
     } catch (err) {
       if (err instanceof DatabaseError && (err.error as { code: string })?.code === DatabaseErrorCode.UniqueViolation) {
         throw new BadRequestError({ message: `Gateway with name "${name}" already exists` });
@@ -888,6 +962,15 @@ export const gatewayV2ServiceFactory = ({
   };
 
   const heartbeat = async ({ orgPermission }: { orgPermission: OrgServiceActor }) => {
+    if (orgPermission.type === ActorType.GATEWAY) {
+      const gateway = await gatewayV2DAL.findById(orgPermission.id);
+      if (!gateway || gateway.orgId !== orgPermission.orgId) {
+        throw new NotFoundError({ message: `Gateway ${orgPermission.id} not found.` });
+      }
+      await $checkGatewayHealth(gateway.id);
+      return;
+    }
+
     await $validateIdentityAccessToGateway(orgPermission.orgId, orgPermission.id, orgPermission.authMethod);
 
     const gateway = await gatewayV2DAL.findOne({
@@ -939,25 +1022,26 @@ export const gatewayV2ServiceFactory = ({
   };
 
   const getPamSessionKey = async ({ orgPermission }: { orgPermission: OrgServiceActor }) => {
-    const { permission } = await permissionService.getOrgPermission({
-      actor: orgPermission.type,
-      actorId: orgPermission.id,
-      orgId: orgPermission.orgId,
-      actorAuthMethod: orgPermission.authMethod,
-      actorOrgId: orgPermission.orgId,
-      scope: OrganizationActionScope.Any
-    });
+    // Gateway actors are already authenticated via GATEWAY_ACCESS_TOKEN JWT — skip org permission check.
+    if (orgPermission.type !== ActorType.GATEWAY) {
+      const { permission } = await permissionService.getOrgPermission({
+        actor: orgPermission.type,
+        actorId: orgPermission.id,
+        orgId: orgPermission.orgId,
+        actorAuthMethod: orgPermission.authMethod,
+        actorOrgId: orgPermission.orgId,
+        scope: OrganizationActionScope.Any
+      });
 
-    ForbiddenError.from(permission).throwUnlessCan(
-      OrgPermissionGatewayActions.CreateGateways,
-      OrgPermissionSubjects.Gateway
-    );
+      ForbiddenError.from(permission).throwUnlessCan(
+        OrgPermissionGatewayActions.CreateGateways,
+        OrgPermissionSubjects.Gateway
+      );
+    }
 
     return gatewayV2DAL.transaction(async (tx) => {
       const gateway = await gatewayV2DAL.findOne(
-        {
-          identityId: orgPermission.id
-        },
+        orgPermission.type === ActorType.GATEWAY ? { id: orgPermission.id } : { identityId: orgPermission.id },
         tx
       );
 
@@ -1098,6 +1182,242 @@ export const gatewayV2ServiceFactory = ({
     };
   };
 
+  const getGatewayById = async ({ gatewayId }: { gatewayId: string }) => {
+    const gateway = await gatewayV2DAL.findById(gatewayId);
+    if (!gateway) {
+      throw new NotFoundError({ message: `Gateway ${gatewayId} not found` });
+    }
+    return gateway;
+  };
+
+  // --- V3 service methods ---
+
+  const createGateway = async ({
+    orgId,
+    actorId,
+    actorType,
+    actorAuthMethod,
+    name
+  }: {
+    orgId: string;
+    actorId: string;
+    actorType: ActorType;
+    actorAuthMethod: ActorAuthMethod;
+    name: string;
+  }) => {
+    const { permission } = await permissionService.getOrgPermission({
+      actor: actorType,
+      actorId,
+      orgId,
+      actorAuthMethod,
+      actorOrgId: orgId,
+      scope: OrganizationActionScope.Any
+    });
+
+    ForbiddenError.from(permission).throwUnlessCan(
+      OrgPermissionGatewayActions.CreateGateways,
+      OrgPermissionSubjects.Gateway
+    );
+
+    const existingGateway = await gatewayV2DAL.find({ orgId, name });
+    if (existingGateway.length > 0) {
+      throw new BadRequestError({ message: `A gateway named "${name}" already exists` });
+    }
+
+    try {
+      const gateway = await gatewayV2DAL.create({ orgId, name });
+      return gateway;
+    } catch (err) {
+      if (err instanceof DatabaseError && (err.error as { code: string })?.code === DatabaseErrorCode.UniqueViolation) {
+        throw new BadRequestError({ message: `A gateway named "${name}" already exists` });
+      }
+      throw err;
+    }
+  };
+
+  const configureTokenAuth = async ({
+    orgPermission,
+    gatewayId
+  }: {
+    orgPermission: OrgServiceActor;
+    gatewayId: string;
+  }) => {
+    const { permission } = await permissionService.getOrgPermission({
+      actor: orgPermission.type,
+      actorId: orgPermission.id,
+      orgId: orgPermission.orgId,
+      actorAuthMethod: orgPermission.authMethod,
+      actorOrgId: orgPermission.orgId,
+      scope: OrganizationActionScope.Any
+    });
+
+    ForbiddenError.from(permission).throwUnlessCan(
+      OrgPermissionGatewayActions.EditGateways,
+      OrgPermissionSubjects.Gateway
+    );
+
+    const gateway = await gatewayV2DAL.findById(gatewayId);
+    if (!gateway || gateway.orgId !== orgPermission.orgId) {
+      throw new NotFoundError({ message: `Gateway ${gatewayId} not found` });
+    }
+
+    const gatewayToken = $generateEnrollmentToken();
+
+    const record = await gatewayEnrollmentTokenDAL.transaction(async (tx) => {
+      // Delete any existing unused enrollment tokens for this gateway
+      const existingTokens = await gatewayEnrollmentTokenDAL.find({ gatewayId }, { tx });
+      const unusedTokenIds = existingTokens.filter((t) => !t.usedAt).map((t) => t.id);
+      if (unusedTokenIds.length > 0) {
+        await gatewayEnrollmentTokenDAL.delete({ $in: { id: unusedTokenIds } }, tx);
+      }
+
+      return gatewayEnrollmentTokenDAL.create(
+        {
+          orgId: orgPermission.orgId,
+          name: gateway.name,
+          tokenHash: gatewayToken.tokenHash,
+          ttl: ENROLLMENT_TOKEN_TTL_SECONDS,
+          expiresAt: gatewayToken.expiresAt,
+          gatewayId
+        },
+        tx
+      );
+    });
+
+    return { ...record, token: gatewayToken.plainToken };
+  };
+
+  const connectGateway = async ({
+    orgId,
+    actorId,
+    actorType,
+    relayName
+  }: {
+    orgId: string;
+    actorId: string;
+    actorType: ActorType;
+    relayName?: string;
+  }) => {
+    const orgCAs = await $getOrgCAs(orgId);
+
+    if (actorType === ActorType.GATEWAY) {
+      const gateway = await gatewayV2DAL.findById(actorId);
+      if (!gateway || gateway.orgId !== orgId) {
+        throw new NotFoundError({ message: `Gateway ${actorId} not found` });
+      }
+
+      let resolvedRelay: TRelays | undefined;
+      if (relayName) {
+        resolvedRelay = await relayDAL.findOne({ orgId, name: relayName });
+        if (!resolvedRelay) resolvedRelay = await relayDAL.findOne({ name: relayName, orgId: null });
+        if (!resolvedRelay) throw new NotFoundError({ message: `Relay ${relayName} not found` });
+      } else {
+        if (!gateway.relayId) throw new NotFoundError({ message: "No relay associated with this gateway" });
+        resolvedRelay = await relayDAL.findById(gateway.relayId);
+        if (!resolvedRelay) throw new NotFoundError({ message: "No relay associated with this gateway" });
+      }
+
+      return $issueGatewayCerts({ orgId, orgCAs, relayName: resolvedRelay.name, gateway });
+    }
+
+    // Identity-based flow: delegate to registerGateway
+    throw new BadRequestError({ message: "Use POST /api/v2/gateways for identity-based registration" });
+  };
+
+  const enrollGateway = async ({ token, relayName }: { token: string; relayName?: string }) => {
+    const tokenHash = crypto.nativeCrypto.createHash("sha256").update(token).digest("hex");
+
+    const tokenRecord = await gatewayEnrollmentTokenDAL.findOne({ tokenHash });
+    if (!tokenRecord) {
+      throw new BadRequestError({ message: "Invalid enrollment token" });
+    }
+
+    if (tokenRecord.expiresAt < new Date()) {
+      throw new BadRequestError({ message: "Enrollment token has expired" });
+    }
+
+    const { orgId, name } = tokenRecord;
+
+    // Resolve the relay before consuming the token so a missing relay doesn't burn it.
+    let relay: TRelays | undefined;
+    if (relayName) {
+      relay = await relayDAL.findOne({ orgId, name: relayName });
+      if (!relay) relay = await relayDAL.findOne({ name: relayName, orgId: null });
+      if (!relay) throw new NotFoundError({ message: `Relay ${relayName} not found` });
+    } else {
+      // Auto-select: prefer a healthy org-specific relay, fall back to a healthy global one
+      const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
+      const isHealthy = (r: TRelays) => r.heartbeat && r.heartbeat > oneHourAgo;
+
+      const orgRelays = await relayDAL.find({ orgId });
+      relay = orgRelays.find(isHealthy) ?? orgRelays[0];
+
+      if (!relay) {
+        const globalRelays = await relayDAL.find({ orgId: null });
+        relay = globalRelays.find(isHealthy) ?? globalRelays[0];
+      }
+
+      if (!relay) throw new NotFoundError({ message: "No relay available for auto-selection" });
+    }
+
+    // Atomic single-use consumption: only marks the token as used if usedAt is still null.
+    // The WHERE usedAt IS NULL ensures concurrent requests can't both succeed.
+    const consumed = await gatewayEnrollmentTokenDAL.transaction(async (tx) => {
+      const rows = await tx(TableName.GatewayEnrollmentTokens)
+        .where({ id: tokenRecord.id })
+        .whereNull("usedAt")
+        .update({ usedAt: new Date() })
+        .returning("*");
+      return rows.length > 0;
+    });
+    if (!consumed) {
+      throw new BadRequestError({ message: "Enrollment token has already been used" });
+    }
+
+    const orgCAs = await $getOrgCAs(orgId);
+
+    try {
+      // The gateway record was created at token creation time.
+      // Bump tokenVersion to invalidate any previous JWT and set the relay.
+      if (!tokenRecord.gatewayId) {
+        throw new BadRequestError({ message: "Enrollment token is not linked to a gateway" });
+      }
+      const existing = await gatewayV2DAL.findById(tokenRecord.gatewayId);
+      if (!existing) throw new NotFoundError({ message: `Gateway ${tokenRecord.gatewayId} not found` });
+      const gateway = await gatewayV2DAL.updateById(existing.id, {
+        $incr: { tokenVersion: 1 },
+        relayId: relay.id,
+        heartbeat: null,
+        lastHealthCheckStatus: null
+      });
+
+      const certs = await $issueGatewayCerts({ orgId, orgCAs, relayName: relay.name, gateway });
+
+      const appCfg = getConfig();
+      const accessToken = crypto.jwt().sign(
+        {
+          gatewayId: gateway.id,
+          orgId,
+          authTokenType: AuthTokenType.GATEWAY_ACCESS_TOKEN,
+          tokenVersion: gateway.tokenVersion ?? 1
+        },
+        appCfg.AUTH_SECRET
+      );
+
+      return {
+        accessToken,
+        gatewayName: gateway.name,
+        orgId,
+        ...certs
+      };
+    } catch (err) {
+      if (err instanceof DatabaseError && (err.error as { code: string })?.code === DatabaseErrorCode.UniqueViolation) {
+        throw new BadRequestError({ message: `Gateway with name "${name}" already exists` });
+      }
+      throw err;
+    }
+  };
+
   return {
     listGateways,
     registerGateway,
@@ -1108,6 +1428,12 @@ export const gatewayV2ServiceFactory = ({
     triggerHeartbeat,
     getPamSessionKey,
     healthcheckNotify,
-    getConnectedResources
+    getConnectedResources,
+    getGatewayById,
+    enrollGateway,
+    // V3
+    createGateway,
+    configureTokenAuth,
+    connectGateway
   };
 };

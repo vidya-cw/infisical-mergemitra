@@ -88,7 +88,8 @@ export type TCreateAuditLogDTO = {
     | AcmeProfileActor
     | AcmeAccountActor
     | EstAccountActor
-    | ScepAccountActor;
+    | ScepAccountActor
+    | GatewayActor;
   orgId?: string;
   projectId?: string;
 } & BaseAuthData;
@@ -731,7 +732,13 @@ export enum EventType {
   // Secret Validation Rules
   SECRET_VALIDATION_RULE_CREATE = "secret-validation-rule-create",
   SECRET_VALIDATION_RULE_UPDATE = "secret-validation-rule-update",
-  SECRET_VALIDATION_RULE_DELETE = "secret-validation-rule-delete"
+  SECRET_VALIDATION_RULE_DELETE = "secret-validation-rule-delete",
+
+  // Gateway Enrollment Tokens
+  GATEWAY_ENROLLMENT_TOKEN_CREATE = "gateway-enrollment-token-create",
+  GATEWAY_ENROLLMENT_TOKEN_DELETE = "gateway-enrollment-token-delete",
+  GATEWAY_ENROLL = "gateway-enroll",
+  GATEWAY_RE_ENROLL = "gateway-re-enroll"
 }
 
 // Maps each actor type to the JSONB key that holds the actor's primary ID in actorMetadata.
@@ -810,6 +817,10 @@ interface ScepAccountActorMetadata {
 
 interface UnknownUserActorMetadata {}
 
+interface GatewayActorMetadata {
+  gatewayId: string;
+}
+
 export interface UserActor {
   type: ActorType.USER;
   metadata: UserActorMetadata;
@@ -863,6 +874,12 @@ export interface ScepAccountActor {
   type: ActorType.SCEP_ACCOUNT;
   metadata: ScepAccountActorMetadata;
 }
+
+export interface GatewayActor {
+  type: ActorType.GATEWAY;
+  metadata: GatewayActorMetadata;
+}
+
 export type Actor =
   | UserActor
   | ServiceActor
@@ -873,7 +890,8 @@ export type Actor =
   | AcmeProfileActor
   | AcmeAccountActor
   | EstAccountActor
-  | ScepAccountActor;
+  | ScepAccountActor
+  | GatewayActor;
 
 interface GetSecretsEvent {
   type: EventType.GET_SECRETS;
@@ -5764,6 +5782,38 @@ interface SecretValidationRuleDeleteEvent {
   };
 }
 
+interface GatewayEnrollmentTokenCreateEvent {
+  type: EventType.GATEWAY_ENROLLMENT_TOKEN_CREATE;
+  metadata: {
+    tokenId: string;
+    name: string;
+  };
+}
+
+interface GatewayEnrollmentTokenDeleteEvent {
+  type: EventType.GATEWAY_ENROLLMENT_TOKEN_DELETE;
+  metadata: {
+    tokenId: string;
+    name: string;
+  };
+}
+
+interface GatewayEnrollEvent {
+  type: EventType.GATEWAY_ENROLL;
+  metadata: {
+    gatewayId: string;
+    name: string;
+  };
+}
+
+interface GatewayReEnrollEvent {
+  type: EventType.GATEWAY_RE_ENROLL;
+  metadata: {
+    gatewayId: string;
+    name: string;
+  };
+}
+
 export type Event =
   | CreateSubOrganizationEvent
   | UpdateSubOrganizationEvent
@@ -6285,4 +6335,8 @@ export type Event =
   | ScepRenewalEvent
   | SecretValidationRuleCreateEvent
   | SecretValidationRuleUpdateEvent
-  | SecretValidationRuleDeleteEvent;
+  | SecretValidationRuleDeleteEvent
+  | GatewayEnrollmentTokenCreateEvent
+  | GatewayEnrollmentTokenDeleteEvent
+  | GatewayEnrollEvent
+  | GatewayReEnrollEvent;

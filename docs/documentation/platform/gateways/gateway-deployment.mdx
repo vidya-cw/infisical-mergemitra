@@ -6,9 +6,87 @@ description: "Complete guide to deploying Infisical Gateways including network c
 Infisical Gateways enables secure communication between your private resources and the Infisical platform without exposing inbound ports in your network.
 This guide covers everything you need to deploy and configure Infisical Gateways.
 
-## Deployment Steps
+## Deployment Methods
 
-To successfully deploy an Infisical Gateway for use, follow these steps in order.
+Infisical supports two methods for deploying gateways:
+
+- **Enrollment Token (Recommended):** The simplest way to deploy a gateway. Create it from the Infisical UI and run a single CLI command on the target machine.
+- **Machine Identity:** Provision a machine identity in advance and use its credentials to authenticate the gateway. Useful for automated/programmatic deployments.
+
+---
+
+## Method 1: Enrollment Token
+
+The recommended way to deploy a gateway. Create the gateway in the Infisical UI, which gives you a one-time CLI command to run on the target machine.
+
+<Steps>
+  <Step title="Set Up a Relay Server">
+    Ensure a relay server is running and accessible before you deploy any gateways. You have two options:
+    - **Managed relay (Infisical Cloud, US/EU only):** If you are using Infisical Cloud in the US or EU regions, you can use the provided managed relay.
+    - **Self-hosted relay:** For all other cases, you must deploy your own relay server. See the [Relay Deployment Guide](/documentation/platform/gateways/relay-deployment).
+  </Step>
+  <Step title="Create the Gateway in the UI">
+    1. Navigate to **Organization Settings > Networking > Gateways**.
+    2. Click **Create Gateway**.
+    3. Enter a name for your gateway and select a relay (or use "Auto Select Relay").
+    4. Choose your deployment method (CLI or systemd).
+    5. Copy the generated CLI command. The command includes a one-time enrollment token that expires in 1 hour.
+  </Step>
+  <Step title="Install the Infisical CLI">
+    Make sure the Infisical CLI is installed on the target machine. See the [CLI Installation Guide](/cli/overview) for instructions.
+  </Step>
+  <Step title="Run the CLI Command">
+    Run the command you copied from the UI on the target machine. This single command enrolls the gateway and starts it immediately.
+
+    <Tabs>
+      <Tab title="Linux Server (Production)">
+        For production deployments on Linux, install as a systemd service:
+        ```bash
+        sudo infisical gateway systemd install my-gateway \
+          --enroll-method=token \
+          --token=<enrollment-token> \
+          --domain=<your-infisical-domain>
+        sudo systemctl start infisical-gateway
+        ```
+      </Tab>
+      <Tab title="Development & Testing">
+        For development or testing, run directly in the foreground:
+        ```bash
+        infisical gateway start my-gateway \
+          --enroll-method=token \
+          --token=<enrollment-token> \
+          --domain=<your-infisical-domain>
+        ```
+      </Tab>
+    </Tabs>
+
+    <Info>
+      The enrollment token can only be used once and expires after 1 hour. If it expires, use the **Re-enroll** option in the gateway's context menu to generate a new one.
+    </Info>
+  </Step>
+  <Step title="Verify Your Gateway Deployment">
+    After deployment, verify your gateway is working:
+    1. **Check logs** for "Gateway started successfully" message.
+    2. **Verify registration** in the Infisical UI. Navigate to **Networking > Gateways** and confirm the gateway shows a "Healthy" status.
+    3. **Test connectivity** by creating a resource that uses the gateway to access a private service.
+  </Step>
+</Steps>
+
+### Re-enrollment
+
+To move a gateway to a different machine or regenerate its credentials:
+
+1. Click the context menu (three dots) next to the gateway and select **Re-enroll**.
+2. Copy the new CLI command and run it on the new machine.
+3. The existing gateway continues running until the new machine enrolls. Once the new machine connects, the old machine's credentials are automatically revoked. This enables zero-downtime machine migrations.
+
+---
+
+## Method 2: Machine Identity
+
+The machine identity method uses pre-provisioned credentials to authenticate the gateway. This is useful for automated deployments where you manage identities programmatically.
+
+### Deployment Steps
 
 <Steps>
   <Step title="Provision a Machine Identity">
@@ -122,7 +200,7 @@ To successfully deploy an Infisical Gateway for use, follow these steps in order
       <Tab title="Linux Server (Production)">
         For production deployments on Linux servers, install the Gateway as a systemd service so that it runs securely in the background and automatically restarts on failure or system reboot:
         ```bash
-        sudo infisical gateway systemd install --token <your-machine-identity-token> --domain <your-infisical-domain> --name <gateway-name>
+        sudo infisical gateway systemd install <gateway-name> --token <your-machine-identity-token> --domain <your-infisical-domain>
         sudo systemctl start infisical-gateway
         ```
 
@@ -173,7 +251,7 @@ To successfully deploy an Infisical Gateway for use, follow these steps in order
         For development or testing environments:
 
         ```bash
-        sudo infisical gateway start --token <token> --name=<gateway-name>
+        infisical gateway start <gateway-name> --token <token>
         ```
 
         <Info>
@@ -236,9 +314,8 @@ If the gateway cannot connect to the relay:
 <Accordion title="How do I troubleshoot authentication failures?">
 If you encounter authentication failures:
 
-1. Verify machine identity credentials are correct
-2. Check token expiration and renewal
-3. Ensure authentication method is properly configured
+- **Enrollment token flow:** Ensure the enrollment token has not expired or already been used. If the gateway was re-enrolled, the old machine's credentials are no longer valid.
+- **Machine identity flow:** Verify credentials are correct, check token expiration, and ensure the authentication method is properly configured.
 </Accordion>
 
 <Accordion title="Where can I find gateway logs?">
@@ -255,8 +332,25 @@ Check gateway logs for detailed error information:
 - **Local installation:** Logs appear in the terminal where you started the gateway
 </Accordion>
 
-<Accordion title="Where is the gateway configuration file stored?">
-For systemd-based installations, the gateway's configuration file is stored at `/etc/infisical/gateway.conf`. You may reference or inspect this file for troubleshooting advanced configuration issues.
+<Accordion title="What happens if my enrollment token expires?">
+Enrollment tokens expire after 1 hour. If the token expires before you run the CLI command, the gateway will show as "Expired" in the UI. Click the context menu (three dots) next to it and select **Re-enroll** to generate a new token.
+</Accordion>
+
+<Accordion title="How do I move a gateway to a different machine?">
+Click the context menu next to the gateway and select **Re-enroll**. This generates a new enrollment token you can use on the new machine. The existing gateway continues running until the new machine enrolls, so there is no downtime during the migration.
+</Accordion>
+
+<Accordion title="Where are gateway credentials stored?">
+When using the enrollment token flow, each gateway's access token and domain are saved to a config file scoped by gateway name:
+
+- **Running as root/sudo:** `/etc/infisical/gateways/<name>.conf`
+- **Running as a regular user:** `~/.infisical/gateways/<name>.conf`
+
+This allows multiple gateways to run on the same machine without conflicting. For systemd-based installations, the configuration is at `/etc/infisical/gateway.conf`. All config files are created with restricted permissions (0600) so only the owner can read them.
+</Accordion>
+
+<Accordion title="Can I run multiple gateways on the same machine?">
+Yes. Each gateway stores its credentials in a separate config file scoped by name (e.g., `~/.infisical/gateways/my-gateway.conf`). You can enroll and start multiple gateways in separate terminal sessions using different names.
 </Accordion>
 
 <Accordion title="What happens if there is a network interruption?">

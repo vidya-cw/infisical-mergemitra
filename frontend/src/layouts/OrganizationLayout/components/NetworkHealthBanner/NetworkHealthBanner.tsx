@@ -70,7 +70,7 @@ export const NetworkHealthBanner = () => {
         ) {
           return true;
         }
-        return isHeartbeatStale(g.heartbeat);
+        return "heartbeat" in g && isHeartbeatStale(g.heartbeat);
       }).length ?? 0,
     [gateways]
   );
