@@ -103,9 +103,9 @@ export const useSelectOrganization = () => {
       return data;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: [organizationKeys.getUserOrganizations, projectKeys.getAllUserProjects]
-      });
+      queryClient.invalidateQueries({ queryKey: authKeys.getAuthToken });
+      queryClient.invalidateQueries({ queryKey: organizationKeys.getUserOrganizations });
+      queryClient.invalidateQueries({ queryKey: projectKeys.getAllUserProjects() });
     }
   });
 };
@@ -300,6 +300,8 @@ export const useGetAuthToken = () =>
   useQuery({
     queryKey: authKeys.getAuthToken,
     queryFn: fetchAuthToken,
+    staleTime: 0,
+    gcTime: 0,
     retry: 0
   });
 
